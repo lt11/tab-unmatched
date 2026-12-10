@@ -1,9 +1,11 @@
 #!/bin/bash
 
 ### Runs a whole feature progression: run-1<r> keeps every feature, run-2<r>
-### drops the first feature of drop_order, run-3<r> the first two and so on,
+### drops from each model the first feature of its own list (drop_order_xgb,
+### drop_order_tbn, drop_order_lgb), run-3<r> the first two and so on,
 ### with one seeded replicate <r> per letter in reps; then it collects the
-### stats with get-stats.sh and plots them with plot-featprog-reps.R.
+### stats with get-stats.sh, plots them with plot-featprog-reps.R and
+### averages the run-1 feature importance with make-mean-imp.R.
 ### It sits in ${dir_base}/scr next to the rest of the code; metadata.csv and
 ### index-paths.txt, both kept by hand, go in ${dir_base}/dat/tab.
 ### Usage: nohup bash scr/superrunner.sh > superrunner.log 2>&1 &
@@ -22,29 +24,50 @@ run_hf="true"
 ### the replicates and their seeds, in the same order
 reps=(a b c d e)
 all_seeds=(21709 11796 17856 24207 12554)
-### the features dropped cumulatively, run-N drops the first N-1: any of
-### valid_drop_features in the python script, quoted if holding '>'
-drop_order=('AF'
-            'subs_type_NA'
-            'pop_max'
-            'AD'
-            'DP'
-            'CNT'
-            'ontology_frame_shift_indel'
-            'trinucleotide_CAT'
-            'ontology_NR'
-            'trinucleotide_NA'
-            'subs_type_G>A'
-            'subs_type_T>C'
-            'ontology_missense'
-            'trinucleotide_AAA'
-            'trinucleotide_CGG')
+### the features dropped cumulatively, one list per model (XGBoost, TabNet,
+### LightGBM): run-N drops the first N-1 of each list from its own model;
+### any of valid_drop_features in the python script, quoted if holding '>';
+### the three lists must hold the same number of features
+drop_order_xgb=('AF'
+                'subs_type_NA'
+                'pop_max'
+                'DP'
+                'AD'
+                'CNT'
+                'ontology_frame_shift_indel'
+                'trinucleotide_NA'
+                'subs_type_G>A'
+                'subs_type_C>T'
+                'ontology_missense')
+drop_order_lgb=('AF'
+                'subs_type_NA'
+                'pop_max'
+                'CNT'
+                'AD'
+                'trinucleotide_NA'
+                'ontology_frame_shift_indel'
+                'DP'
+                'ontology_inframe_indel'
+                'trinucleotide_TCA'
+                'subs_type_G>T')
+drop_order_tbn=('ontology_inframe_indel'
+                'AD'
+                'trinucleotide_NA'
+                'AF'
+                'pop_max'
+                'subs_type_NA'
+                'CNT'
+                'trinucleotide_GTT'
+                'subs_type_A>G'
+                'DP'
+                'trinucleotide_ACG')
+
 ### the interpreters
 py_bin="python"
 r_bin="Rscript"
 
 ### fixed settings: the code, all of it next to this script
-py_main="unc-normal-drop-10.py"
+py_main="unc-normal-drop-11.py"
 r_per_run=(make-score calculate-tmb box-tmb
            make-score-snv make-score-sid make-score-sbs make-score-tbt)
 ### the sets of the split column, each with its folder under dat/vcf, in the
@@ -328,12 +351,40 @@ sum_of_code () {
 }
 
 ### the settings a finished run must share with the current ones to be
-### kept: $1 is the seed, the rest the dropped features
+### kept: $1 is the seed, the dropped features are the globals d_xgb, d_tbn
+### and d_lgb, set by the main loop
 run_config () {
-  local seed="$1"
+  printf 'seed=%s\nrun_logit=%s\nrun_hf=%s\n' "$1" "${run_logit}" "${run_hf}"
+  printf 'drop_xgb=%s\ndrop_tbn=%s\ndrop_lgb=%s\ndata=%s\n' \
+    "${d_xgb[*]}" "${d_tbn[*]}" "${d_lgb[*]}" "${stamp_vcf}"
+}
+
+### the checks on one drop list: $1 its name, the rest its features; no
+### repeats and no 'none', since run-1 keeps every feature already
+check_drop_list () {
+  local name="$1" f dup
   shift
-  printf 'seed=%s\nrun_logit=%s\nrun_hf=%s\ndrop_features=%s\ndata=%s\n' \
-    "${seed}" "${run_logit}" "${run_hf}" "$*" "${stamp_vcf}"
+  for f in "$@"; do
+    [ "${f}" != "none" ] \
+      || die "${name} holds 'none', but run-1 keeps every feature already"
+  done
+  dup=$(printf '%s\n' "$@" | sort | uniq -d)
+  [ -z "${dup}" ] || die "listed more than once in ${name}:" ${dup}
+}
+
+### every feature of a drop list must be a column of the training table, or
+### its run would train on one feature more than planned: $1 the list's
+### name, the rest its features
+check_drop_columns () {
+  local name="$1" f
+  shift
+  for f in "$@"; do
+    case ",${header}," in
+      *",${f},"*) ;;
+      *) die "${f} in ${name} is not a column of" \
+             "${dir_feat}/train-df-flt.csv" ;;
+    esac
+  done
 }
 
 ### the number of features a run trained on, from its LightGBM model
@@ -358,15 +409,24 @@ check_n_features () {
 }
 
 ### one replicate of one feature set: $1 is the run number, $2 the replicate,
-### $3 its seed, the rest the dropped features (none for run-1)
+### $3 its seed; the features each model drops are the globals d_xgb, d_tbn
+### and d_lgb, set by the main loop, since bash cannot pass three arrays;
+### finally the other parameters are:
+### want: the run-config this run should have, from run_config "${seed}"
+### have: the run-config saved in an existing run-config.txt (minus the code= line), compared with want
+### f: loop variable over the files that must exist after the R scripts (scores.txt, metadata-tmb.txt)
+### m: loop variable over the models when checking the auc-<model>-<set>.txt files
+### r: loop variable over the per-run R scripts (make-score, calculate-tmb, ...)
+### s: loop variable over the sets when checking the preds-<set>.csv files
+### t_start: the SECONDS value at the start of this run, to report its duration
+### r_args: an array of arguments for the current R script: just the run folder, plus metadata.csv for calculate-tmb
 run_one () {
   local n_set="$1" rep="$2" seed="$3"
-  shift 3
   local name="run-${n_set}${rep}"
   local dir_run="${dir_base}/run-${n_set}${rep}"
   local log_py="${dir_run}/log/log-${py_main%.py}.txt"
   local want have f m r s t_start r_args
-  want=$(run_config "${seed}" "$@")
+  want=$(run_config "${seed}")
 
   ### a finished run is kept, provided it was made with the current settings
   if [ -f "${dir_run}/.done" ]; then
@@ -392,13 +452,14 @@ run_one () {
   { printf '%s\n' "${want}"; printf 'code=%s\n' "${sum_code}"; } \
     > "${dir_run}/run-config.txt"
   t_start=${SECONDS}
-  say "${name}: seed ${seed}, $((n_set - 1)) features dropped"
+  say "${name}: seed ${seed}, $((n_set - 1)) features dropped;" \
+      "xgb: ${d_xgb[*]}; tbn: ${d_tbn[*]}; lgb: ${d_lgb[*]}"
 
   ### the working directory is the log folder, so that nothing the scripts
   ### might write next to it lands outside the run
   ( cd "${dir_run}/log" && "${py_bin}" -u "${dir_scr}/${py_main}" \
-      "${seed}" "${run_logit}" "${run_hf}" --drop-features "$@" \
-      --stage train --dir-feat "${dir_feat}" --dir-out "${dir_run}/res" \
+      "${seed}" "${run_logit}" "${run_hf}" --drop-xgb "${d_xgb[@]}" \
+      --drop-tbn "${d_tbn[@]}" --drop-lgb "${d_lgb[@]}" --stage train --dir-feat "${dir_feat}" --dir-out "${dir_run}/res" \
       > "${log_py}" 2>&1 ) \
     || die "${name}: ${py_main} failed, see ${log_py}"
   for s in ${sets_py}; do
@@ -462,7 +523,7 @@ export MPLBACKEND=Agg
 for prog in "${py_bin}" "${r_bin}" gunzip cksum; do
   command -v "${prog}" > /dev/null || die "${prog} not found"
 done
-for f in "${py_main}" get-stats.sh plot-featprog-reps.R; do
+for f in "${py_main}" get-stats.sh plot-featprog-reps.R make-mean-imp.R; do
   [ -f "${dir_scr}/${f}" ] || die "${f} not found in ${dir_scr}"
 done
 for r in "${r_per_run[@]}"; do
@@ -485,23 +546,27 @@ for s in "${all_seeds[@]}"; do
   [[ "${s}" =~ ^[0-9]+$ ]] || die "seed '${s}' is not a number"
 done
 
-### the features to drop: no repeats, no 'none', and every name known to the
+### the features to drop: as many for every model, so that run-N drops N-1
+### from each of them; no repeats, no 'none', and every name known to the
 ### python script, which refuses the unknown ones
-for f in "${drop_order[@]}"; do
-  [ "${f}" != "none" ] \
-    || die "drop_order holds 'none', but run-1 keeps every feature already"
-done
-dup_drops=$(printf '%s\n' "${drop_order[@]}" | sort | uniq -d)
-[ -z "${dup_drops}" ] \
-  || die "listed more than once in drop_order:" ${dup_drops}
-if [ "${#drop_order[@]}" -gt 0 ]; then
+n_xgb=${#drop_order_xgb[@]}
+n_tbn=${#drop_order_tbn[@]}
+n_lgb=${#drop_order_lgb[@]}
+[ "${n_xgb}" -eq "${n_tbn}" ] && [ "${n_xgb}" -eq "${n_lgb}" ] \
+  || die "drop_order_xgb, drop_order_tbn and drop_order_lgb hold" \
+         "${n_xgb}, ${n_tbn} and ${n_lgb} features; they must hold as many"
+check_drop_list drop_order_xgb "${drop_order_xgb[@]}"
+check_drop_list drop_order_tbn "${drop_order_tbn[@]}"
+check_drop_list drop_order_lgb "${drop_order_lgb[@]}"
+if [ "${n_xgb}" -gt 0 ]; then
   "${py_bin}" "${dir_scr}/${py_main}" "${all_seeds[0]}" --dry-run \
-    --drop-features "${drop_order[@]}" > /dev/null \
-    || die "${py_main} refused drop_order, see above"
+    --drop-xgb "${drop_order_xgb[@]}" --drop-tbn "${drop_order_tbn[@]}" \
+    --drop-lgb "${drop_order_lgb[@]}" > /dev/null \
+    || die "${py_main} refused the drop lists, see above"
 fi
 
 ### a run folder outside the current plan would end up in the stats
-n_sets=$((${#drop_order[@]} + 1))
+n_sets=$((n_xgb + 1))
 for d in "${dir_base}"/run-*; do
   name="${d##*/}"
   [ -d "${d}" ] && [[ "${name}" =~ ${re_run} ]] || continue
@@ -560,16 +625,11 @@ else
   prep_feat
 fi
 
-### every feature to drop must be a column of the training table, or its
-### run would train on one feature more than planned
+### every feature to drop must be a column of the training table
 header=$(head -1 "${dir_feat}/train-df-flt.csv" | tr -d '"\r')
-for f in "${drop_order[@]}"; do
-  case ",${header}," in
-    *",${f},"*) ;;
-    *) die "${f} in drop_order is not a column of" \
-           "${dir_feat}/train-df-flt.csv" ;;
-  esac
-done
+check_drop_columns drop_order_xgb "${drop_order_xgb[@]}"
+check_drop_columns drop_order_tbn "${drop_order_tbn[@]}"
+check_drop_columns drop_order_lgb "${drop_order_lgb[@]}"
 
 ## clmnt ----------------------------------------------------------------------
 
@@ -580,15 +640,20 @@ n_kept=0
 
 n_set=1
 while [ "${n_set}" -le "${n_sets}" ]; do
-  ### run-N drops the first N-1 features of drop_order
+  ### run-N drops the first N-1 features of each model's list, run-1 none;
+  ### run_one reads these three arrays
   if [ "${n_set}" -eq 1 ]; then
-    drops=(none)
+    d_xgb=(none)
+    d_tbn=(none)
+    d_lgb=(none)
   else
-    drops=("${drop_order[@]:0:$((n_set - 1))}")
+    d_xgb=("${drop_order_xgb[@]:0:$((n_set - 1))}")
+    d_tbn=("${drop_order_tbn[@]:0:$((n_set - 1))}")
+    d_lgb=("${drop_order_lgb[@]:0:$((n_set - 1))}")
   fi
   i_rep=0
   while [ "${i_rep}" -lt "${#reps[@]}" ]; do
-    run_one "${n_set}" "${reps[i_rep]}" "${all_seeds[i_rep]}" "${drops[@]}"
+    run_one "${n_set}" "${reps[i_rep]}" "${all_seeds[i_rep]}"
     i_rep=$((i_rep + 1))
   done
   n_set=$((n_set + 1))
@@ -614,6 +679,15 @@ say "plots of the test stats"
   "${dir_res}/accu-prog-plots" > "${file_log_plot}" 2>&1 \
   || die "plot-featprog-reps.R failed, see ${file_log_plot}"
 
+### mean and SD of each model's feature importance over the run-1 replicates
+file_log_imp="${dir_res}/log-make-mean-imp.txt"
+say "mean feature importance over the run-1 replicates"
+"${r_bin}" "${dir_scr}/make-mean-imp.R" "${dir_base}" \
+  > "${file_log_imp}" 2>&1 \
+  || die "make-mean-imp.R failed, see ${file_log_imp}"
+[ -s "${dir_res}/mean-imp.txt" ] \
+  || die "no ${dir_res}/mean-imp.txt after make-mean-imp.R"
+
 say "stats on ${splits_trval}"
 bash "${dir_scr}/get-stats.sh" ${splits_trval} > "${file_trval}.tmp" \
   || die "get-stats.sh failed on ${splits_trval}"
@@ -621,4 +695,5 @@ mv "${file_trval}.tmp" "${file_trval}" || die "could not write ${file_trval}"
 
 say "all done: ${n_trained} runs trained, ${n_kept} kept from before, in" \
     "$((SECONDS / 3600)) h $((SECONDS % 3600 / 60)) min"
-say "stats in ${dir_res}/accu-prog, plots in ${dir_res}/accu-prog-plots"
+say "stats in ${dir_res}/accu-prog, plots in ${dir_res}/accu-prog-plots," \
+    "mean importance in ${dir_res}/mean-imp.txt"

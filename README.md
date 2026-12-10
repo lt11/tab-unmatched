@@ -53,7 +53,7 @@ These models are designed to capture nonlinear relationships and interactions be
 
 ### Preprocessing
 
-Categorical variables, including substitution type, trinucleotide context, and functional ontology, are transformed using one-hot encoding to produce a machine-learning–compatible feature space. The encoding scheme is fitted on the training data set and consistently reused across validation and test data sets to ensure feature alignment. In addition, biologically motivated filtering steps are applied to reduce noise: common germline variants are removed based on population frequency (pop_max ≥ 0.01), and the remaining variants are further restricted to a subset of functionally relevant annotation classes.
+Categorical variables, including substitution type, trinucleotide context, and functional ontology, are transformed using one-hot encoding to produce a machine-learning–compatible feature space. The encoding scheme is fitted on the training data set and consistently reused across validation and test data sets to ensure feature alignment. In addition, biologically motivated filtering steps are applied to reduce noise: common germline variants are removed based on population frequency (pop_max ≥ 0.01), and the remaining variants are further restricted to a subset of functionally relevant annotation classes. Feature columns left with a single value in the filtered training data set (for example `ontology_NR`, since no NR annotation passes the annotation filter) are then dropped from every data set, as no model can learn from them.
 
 ---
 

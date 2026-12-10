@@ -18,6 +18,8 @@ quick-superrun.txt
 __pycache__/
 leg
 .vscode
-dat
+dat/splits
+dat/vcf
+dat/feat
 run-*
 res
